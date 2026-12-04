@@ -49,7 +49,10 @@ fn main() {
             return;
         }
         [flag, output_dir] if flag == "--overlay-snapshot" => {
-            overlay::dev::snapshot::run(output_dir);
+            overlay::dev::snapshot::run(output_dir).unwrap_or_else(|error| {
+                eprintln!("Overlay snapshot failed: {error}");
+                std::process::exit(1);
+            });
             return;
         }
         [flag, output_dir] if flag == "--write-app-iconset" => {

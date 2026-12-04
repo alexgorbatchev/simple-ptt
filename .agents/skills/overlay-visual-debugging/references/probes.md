@@ -101,7 +101,7 @@ if std::env::var("DIM_MATRIX").is_ok() {
                     update(STATE_RECORDING, transcript, "", &empty, false, meter);
                     pump(0.075);
                 }
-                capture(mtm, dir, &format!("dim-{dim:.2}-{appearance_name}-{theme}{suffix}"));
+                capture(mtm, dir, &format!("dim-{dim:.2}-{appearance_name}-{theme}{suffix}"))?;
             }
         }
     }
@@ -111,7 +111,9 @@ if std::env::var("DIM_MATRIX").is_ok() {
 }
 ```
 
-Run it with `cargo build --release && DIM_MATRIX=1 ./target/release/simple-ptt --overlay-snapshot .tmp/dim`, then `bun .agents/skills/overlay-visual-debugging/scripts/contrast.ts .tmp/dim dim-`. Pass the capture's `halo_margin` as the third argument when it is not the default.
+Run it with `cargo build --release && DIM_MATRIX=1 ./target/release/simple-ptt --overlay-snapshot .tmp/dim`. Inspect a capture and verify the glyph footprint in a matching `-notext` pair with `agent-snip image diff --threshold 0 --output DIFF.png WITH_TEXT.png WITHOUT_TEXT.png`. For a spot check, sample the same glyph-core pixel in both captures with `agent-snip image probe --at X,Y --json FILE.png`, then pass the two returned hex colors to `agent-snip image probe --contrast '#TEXT' '#BACKDROP'`.
+
+For the full paired-glyph percentile measurement across a tuning matrix, run `bun .agents/skills/overlay-visual-debugging/scripts/contrast.ts .tmp/dim dim-`. Pass the capture's `halo_margin` as the third argument when it is not the default.
 - The body result compares each transcript glyph pixel with the same pixel in the `-notext` capture, which is what is behind that glyph. Without a pair the script falls back to the region median, marked `~`; that method is unreliable with backdrop text behind the glass, and the footer (which the pairs keep) is always measured that way.
 - The regions in `scripts/contrast.ts` fit the recording state on a 2x display. Before trusting any numbers, draw them on one capture (the body region starts 40,35 pixels from the glass corner at `(40 + halo_margin) * 2`) and look at it.
 - Remove the matrix block before committing (`rg -n _MATRIX src/` must print nothing).

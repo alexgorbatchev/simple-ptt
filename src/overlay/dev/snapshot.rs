@@ -1,7 +1,9 @@
 //! Dev tool: `simple-ptt --overlay-snapshot <dir>` renders
 //! every overlay state over light and dark backdrops and captures each with
-//! `screencapture`.
+//! `agent-snip`.
 
+use std::io;
+use std::path::Path;
 use std::process::Command;
 
 use objc2::rc::Retained;
@@ -18,7 +20,7 @@ use objc2_quartz_core::CAGradientLayer;
 
 use crate::app::overlay_style_from_config;
 use crate::config::Config;
-use crate::overlay::{OverlayContent, OverlayWindow};
+use crate::overlay::{rect_contains_point, OverlayContent, OverlayWindow};
 use crate::state::{
     AppState, MicMeterSnapshot, OverlayText, STATE_BUFFER_READY, STATE_ERROR, STATE_PROCESSING,
     STATE_RECORDING, STATE_TRANSFORMING,
@@ -134,49 +136,64 @@ fn overlay_frame(mtm: MainThreadMarker) -> Option<NSRect> {
         .map(|window| window.frame())
 }
 
-fn capture(mtm: MainThreadMarker, dir: &str, name: &str) {
-    let Some(frame) = overlay_frame(mtm) else {
-        eprintln!("{name}: overlay not visible");
-        return;
-    };
-    let screen_height = NSScreen::mainScreen(mtm).unwrap().frame().size.height;
+fn capture_region(frame: NSRect, display: NSRect) -> Option<String> {
     let pad = 40.0;
-    let x = frame.origin.x - pad;
-    let y = screen_height - (frame.origin.y + frame.size.height) - pad;
-    let region = format!(
-        "{},{},{},{}",
-        x.round(),
-        y.round(),
-        (frame.size.width + pad * 2.0).round(),
-        (frame.size.height + pad * 2.0).round()
-    );
-    let path = format!("{dir}/{name}.png");
-    let full = format!("{dir}/full.png");
-    Command::new("/usr/sbin/screencapture")
-        .args(["-x", &full])
-        .status()
-        .expect("screencapture runs");
-    let scale = NSScreen::mainScreen(mtm).unwrap().backingScaleFactor();
-    let crop = format!(
-        "{}x{}+{}+{}",
-        ((frame.size.width + pad * 2.0) * scale).round(),
-        ((frame.size.height + pad * 2.0) * scale).round(),
-        (x * scale).round().max(0.0),
-        (y * scale).round().max(0.0)
-    );
-    let status = Command::new("magick")
-        .args([&full, "-crop", &crop, "+repage", &path])
-        .status()
-        .expect("magick runs");
-    println!("{name}: {region} -> {path} ({status})");
+    let x = frame.origin.x - display.origin.x;
+    let y = display.origin.y + display.size.height - (frame.origin.y + frame.size.height);
+    let left = (x - pad).round().max(0.0);
+    let top = (y - pad).round().max(0.0);
+    let right = (x + frame.size.width + pad).round().min(display.size.width);
+    let bottom = (y + frame.size.height + pad)
+        .round()
+        .min(display.size.height);
+    let width = right - left;
+    let height = bottom - top;
+    (width > 0.0 && height > 0.0).then(|| {
+        let [left, top, width, height] = [left, top, width, height].map(|value| value as u32);
+        format!("{left},{top},{width},{height}")
+    })
 }
 
-pub fn run(dir: &str) {
+fn capture(mtm: MainThreadMarker, dir: &str, name: &str) -> io::Result<()> {
+    let Some(frame) = overlay_frame(mtm) else {
+        eprintln!("{name}: overlay not visible");
+        return Ok(());
+    };
+    let display = NSScreen::screens(mtm)
+        .firstObject()
+        .ok_or_else(|| io::Error::other("no primary display"))?
+        .frame();
+    let center = NSPoint::new(
+        frame.origin.x + frame.size.width / 2.0,
+        frame.origin.y + frame.size.height / 2.0,
+    );
+    if !rect_contains_point(display, center) {
+        return Err(io::Error::other(
+            "move the pointer to the primary display before capturing the overlay",
+        ));
+    }
+    let region = capture_region(frame, display)
+        .ok_or_else(|| io::Error::other("overlay is outside the primary display"))?;
+    let path = Path::new(dir).join(format!("{name}.png"));
+    let status = Command::new("agent-snip")
+        .args(["screen", "capture", "--region", &region, "--output"])
+        .arg(&path)
+        .status()
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot run agent-snip: {error}")))?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "agent-snip failed for {name} ({status})"
+        )));
+    }
+    Ok(())
+}
+
+pub fn run(dir: &str) -> io::Result<()> {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
-    std::fs::create_dir_all(dir).unwrap();
+    std::fs::create_dir_all(dir)?;
 
     let state = AppState::new();
     let style = overlay_style_from_config(&Config::default());
@@ -193,7 +210,10 @@ pub fn run(dir: &str) {
     };
     let empty = text("", None);
 
-    let screen = NSScreen::mainScreen(mtm).unwrap().visibleFrame();
+    let screen = NSScreen::screens(mtm)
+        .firstObject()
+        .ok_or_else(|| io::Error::other("no primary display"))?
+        .visibleFrame();
     for dark in [false, true] {
         let theme = if dark { "dark" } else { "light" };
         let backdrop = backdrop(mtm, screen, dark);
@@ -222,28 +242,29 @@ pub fn run(dir: &str) {
         };
         // Like the status poll: one update, then ~75 ms of run loop, and a
         // capture every other tick.
-        let ticks = |name: &str, count: usize, tick: &dyn Fn()| {
+        let ticks = |name: &str, count: usize, tick: &dyn Fn()| -> io::Result<()> {
             for index in 0..count {
                 tick();
                 pump(0.075);
                 if index % 2 == 0 {
-                    capture(mtm, dir, &format!("{theme}-{name}-{index:02}"));
+                    capture(mtm, dir, &format!("{theme}-{name}-{index:02}"))?;
                 }
             }
+            Ok(())
         };
 
         let interim = text(&full, Some(interim_tail));
         state.set_state(STATE_RECORDING);
         ticks("1-pop-in", 8, &|| {
             update(STATE_RECORDING, &interim, "", &empty, false, meter)
-        });
-        capture(mtm, dir, &format!("{theme}-2-recording-interim"));
+        })?;
+        capture(mtm, dir, &format!("{theme}-2-recording-interim"))?;
 
         let final_text = text(&full, None);
         state.set_deepgram_waiting(true);
         update(STATE_RECORDING, &interim, "", &empty, false, meter);
         pump(0.3);
-        capture(mtm, dir, &format!("{theme}-9-waiting-live"));
+        capture(mtm, dir, &format!("{theme}-9-waiting-live"))?;
         state.set_deepgram_waiting(false);
         update(STATE_RECORDING, &final_text, "", &empty, false, meter);
         state.set_overlay_text(full.clone());
@@ -258,14 +279,14 @@ pub fn run(dir: &str) {
             MicMeterSnapshot::default(),
         );
         pump(0.6);
-        capture(mtm, dir, &format!("{theme}-10-waiting-finish"));
+        capture(mtm, dir, &format!("{theme}-10-waiting-finish"))?;
         state.set_deepgram_waiting(false);
         state.set_state(STATE_RECORDING);
 
         let correction = text("make it Friday instead and ", Some("and "));
         ticks("3-correction-reveal", 8, &|| {
             update(STATE_RECORDING, &final_text, "", &correction, true, meter)
-        });
+        })?;
 
         // The corrected text streams into the overlay while transforming.
         let corrected = text(&full.replace("Thursday", "Friday"), None);
@@ -278,8 +299,8 @@ pub fn run(dir: &str) {
                 false,
                 MicMeterSnapshot::default(),
             )
-        });
-        capture(mtm, dir, &format!("{theme}-5-transforming"));
+        })?;
+        capture(mtm, dir, &format!("{theme}-5-transforming"))?;
 
         let done = text(&full.replace("Thursday", "Friday"), None);
         update(
@@ -291,7 +312,7 @@ pub fn run(dir: &str) {
             MicMeterSnapshot::default(),
         );
         pump(0.6);
-        capture(mtm, dir, &format!("{theme}-6-buffer-ready"));
+        capture(mtm, dir, &format!("{theme}-6-buffer-ready"))?;
 
         update(
             STATE_ERROR,
@@ -302,15 +323,20 @@ pub fn run(dir: &str) {
             MicMeterSnapshot::default(),
         );
         pump(0.6);
-        capture(mtm, dir, &format!("{theme}-7-error"));
+        capture(mtm, dir, &format!("{theme}-7-error"))?;
 
         overlay.hide();
         for index in 0..3 {
             pump(0.05);
-            capture(mtm, dir, &format!("{theme}-8-pop-out-{index:02}"));
+            capture(mtm, dir, &format!("{theme}-8-pop-out-{index:02}"))?;
         }
         pump(0.5);
         backdrop.orderOut(None);
         pump(0.3);
     }
+    Ok(())
 }
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod tests;

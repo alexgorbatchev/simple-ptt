@@ -1,17 +1,18 @@
 ---
 name: overlay-visual-debugging
-description: ALWAYS USE when debugging, tuning, or fixing how the simple-ptt overlay looks or moves — Liquid Glass (`NSGlassEffectView`), halo blur, pop and correction animations (Emerge, Unfold, Pop, Slide, Expand), text that shifts, jumps, jitters, reflows, or stutters, or `GlassTuning` values — in `src/overlay/` (`glass.rs`, `mod.rs`, `private_effects.rs`, `text_effects.rs`, `dev/`) or the meter (`src/ui_meter.rs`, `src/ui_meter/`, including the spectrum pills), or when using `simple-ptt --debug` or `--overlay-snapshot`. macOS 26 glass and AppKit animation behave differently from what training data says; MUST READ before changing overlay code. Do NOT use for the settings window (`src/settings_window/`).
+description: Use when debugging, tuning or verifying the simple-ptt AppKit overlay, including Liquid Glass, halo blur, pop and correction animations, transcript layout and motion, spectrum pills, GlassTuning, and the --debug and --overlay-snapshot workflows.
 author: alexgorbatchev
 metadata:
   created_on: 2026-09-27 11:30
-  last_modified: 2026-10-07 15:36
+  last_modified: 2026-12-03 15:57
   status: current
 ---
 
 ## Tools
 
 - `simple-ptt --debug` (`just debug-overlay`, `src/overlay/dev/tuner.rs`): the overlay pinned near the top of the screen, plus a window with a control for every `GlassTuning` and `PillTuning` value, a meter style picker (the `meter_style` values Settings offers), and a voice picker for the meter: a synthetic voice that alternates about 8 seconds soft and 8 seconds 15 dB louder (`voice_level_db`), with a spectrum whose two formants drift (`voice_spectrum_db`), or the microphone set in the user's `[mic]` config, captured through the app's own audio path so the room's real noise and the real spectrum drive the pills (the terminal needs Microphone permission). A readout shows the pills' average noise floor and gate, the top, and the latest loudest band, in dB. The synthetic voice falls silent for 1.5 s every 6 s, so the pills can be watched resting. Then come a correction toggle, a "Loop narration" checkbox (narrates the transcript a word at a time, or the correction while it is shown), "Pop again", and "Copy values", which copies the values for the user to paste. Controls that have no effect under the current values are disabled.
-- `simple-ptt --overlay-snapshot <dir>` (`src/overlay/dev/snapshot.rs`): captures every overlay state over light and dark backdrops as `<dir>/<theme>-<step>.png`, then exits. Use `.tmp/snapshots/` as `<dir>`. It needs Screen Recording permission for the terminal. Captures that show only the desktop wallpaper or solid black mean the display is locked or asleep, or that permission changed; stop and tell the user rather than measuring them.
+- `simple-ptt --overlay-snapshot <dir>` (`src/overlay/dev/snapshot.rs`): captures every overlay state over light and dark backdrops as `<dir>/<theme>-<step>.png`, then exits. Load the `agent-snip` skill and have its CLI on `PATH`. Use a fresh directory under `.tmp/`. Unlock the primary display, move the pointer onto it and grant Screen Recording permission. The runner uses `agent-snip` to capture the composed display region at its original scale. Confirm the PNGs show the overlay and its backdrop before measuring them.
+- For an overlay already visible on screen, use `agent-snip screen capture --region X,Y,WIDTH,HEIGHT --output FILE.png` with display-point coordinates. Include the surrounding glass and background. Use `agent-snip image crop`, `image probe` and `image diff` for default inspection of the resulting PNGs.
 - `assets/view_probe.rs`: a module for scripted, self-exiting runs that samples view geometry and prints who changes a frame. Read [references/probes.md](references/probes.md) before using it.
 - `scripts/contrast.ts`: WCAG contrast of the text against the glass behind it, measured on captures. It is for text colour and legibility bugs; see "Measuring legibility on captures" in [references/probes.md](references/probes.md).
 - lldb and the SDK headers, for private AppKit behavior. The recipes are in [references/probes.md](references/probes.md).
@@ -20,6 +21,7 @@ The tuner-only `OverlayWindow` methods (`pin_to_top`, `glass_tuning`, `set_glass
 
 ## Rules
 
+- Follow the repository's AppKit settings-window guidance for settings changes.
 - Every `simple-ptt` command you run must contain `--overlay-snapshot` or `VIEW_PROBE=1` (with a `run_script` end time). Any other launch (plain, or `--debug` without a probe) blocks the session and is prohibited. For interactive checks, ask the user to run `just debug-overlay`, and to paste the "Copy values" output or describe what they see.
 - Measure before you change code. A claim such as "the text moves" or "the animation is cut short" needs samples: `t=` timestamps with screen rects, frames, or presentation heights, printed by a probe run. Do not diagnose from reasoning, code reading, or screenshots alone.
 - Treat every nonzero deviation as a bug: a 0.2pt drift or a single-frame blip is 1px on a Retina display. Prohibited dismissals: "invisible", "one frame only", "rounding", "AppKit quirk, can't fix".
